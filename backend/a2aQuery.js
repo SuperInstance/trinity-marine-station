@@ -81,6 +81,21 @@ function parseIsoMs(s) {
 }
 
 /**
+ * Build a getter for a dot-notation field path. One level of nesting only.
+ * "priority" -> rec.priority; "payload.depth" -> rec.payload?.depth.
+ */
+function makeFieldGetter(field) {
+  if (field.indexOf(".") === -1) return (rec) => rec == null ? undefined : rec[field];
+  const [head, tail] = field.split(".", 2);
+  return (rec) => {
+    if (rec == null) return undefined;
+    const inner = rec[head];
+    if (inner == null) return undefined;
+    return inner[tail];
+  };
+}
+
+/**
  * Returns true if the record matches the given filter set.
  *
  * Filter shape:
@@ -364,6 +379,113 @@ class A2aQuery {
       spanMs = latestMs - earliestMs;
     }
     return { earliest, latest, spanMs, matched };
+  }
+
+  /**
+   * Extract a single numeric field from every record matching the filter set,
+   * returning a sorted ascending array of finite numbers.
+   *
+   * This is the foundation for any statistical analysis (percentiles, mean,
+   * std-dev, anomaly detection on a metric). Records without the field, or
+   * with a non-finite value, are silently skipped. Use `filter` to invert
+   * that behavior (treat missing as a sentinel or return null).
+   *
+   * @param {string}  field        JSON path (e.g. "priority", "elapsedMs").
+   *                               Dot notation supported one level (e.g.
+   *                               "payload.depth" -> rec.payload.depth).
+   * @param {object}  [filters]    Standard filter set.
+   * @param {object}  [opts]
+   * @param {boolean} [opts.desc]  Sort descending instead of ascending. Default false.
+   * @returns {Promise<number[]>}
+   */
+  async values(field, filters = {}, opts = {}) {
+    if (typeof field !== "string" || field.length === 0) {
+      throw new Error("A2aQuery.values: field (non-empty string) is required");
+    }
+    const desc = opts.desc === true;
+    const get = makeFieldGetter(field);
+    const out = [];
+    for await (const rec of this._iterate(filters)) {
+      const v = get(rec);
+      if (typeof v !== "number" || !Number.isFinite(v)) continue;
+      out.push(v);
+    }
+    out.sort((a, b) => desc ? b - a : a - b);
+    return out;
+  }
+
+  /**
+   * Single-value percentile of a numeric field, in the range [0, 100].
+   *
+   * Linear interpolation between sample points (the "C=1" percentile method,
+   * which is what numpy's default uses). Returns null if fewer than 1 sample
+   * is available.
+   *
+   * @param {string}  field       JSON path.
+   * @param {number}  p           Percentile in [0, 100]. 50 = median, 95 = p95.
+   * @param {object}  [filters]   Standard filter set.
+   * @returns {Promise<number|null>}
+   */
+  async percentile(field, p, filters = {}) {
+    if (typeof field !== "string" || field.length === 0) {
+      throw new Error("A2aQuery.percentile: field (non-empty string) is required");
+    }
+    if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 100) {
+      throw new Error("A2aQuery.percentile: p (number in [0, 100]) is required");
+    }
+    const samples = await this.values(field, filters);
+    if (samples.length === 0) return null;
+    if (samples.length === 1) return samples[0];
+    const rank = (p / 100) * (samples.length - 1);
+    const lo = Math.floor(rank);
+    const hi = Math.ceil(rank);
+    if (lo === hi) return samples[lo];
+    const frac = rank - lo;
+    return samples[lo] * (1 - frac) + samples[hi] * frac;
+  }
+
+  /**
+   * Convenience summary for a numeric field: count, min, max, mean, p50, p95, p99.
+   *
+   * Designed for dashboards that need to show "what's the latency / priority /
+   * depth distribution over the last hour?" without writing the same loop
+   * five times. Returns null if no records pass the filter.
+   *
+   * @param {string}  field
+   * @param {object}  [filters]
+   * @returns {Promise<{
+   *   count: number, min: number|null, max: number|null,
+   *   mean: number|null, p50: number|null, p95: number|null, p99: number|null
+   * }>}
+   */
+  async valuesSummary(field, filters = {}) {
+    const samples = await this.values(field, filters);
+    if (samples.length === 0) {
+      return { count: 0, min: null, max: null, mean: null, p50: null, p95: null, p99: null };
+    }
+    const min = samples[0];
+    const max = samples[samples.length - 1];
+    let sum = 0;
+    for (const v of samples) sum += v;
+    const mean = sum / samples.length;
+    const pct = (p) => {
+      if (samples.length === 1) return samples[0];
+      const rank = (p / 100) * (samples.length - 1);
+      const lo = Math.floor(rank);
+      const hi = Math.ceil(rank);
+      if (lo === hi) return samples[lo];
+      const frac = rank - lo;
+      return samples[lo] * (1 - frac) + samples[hi] * frac;
+    };
+    return {
+      count: samples.length,
+      min,
+      max,
+      mean,
+      p50: pct(50),
+      p95: pct(95),
+      p99: pct(99),
+    };
   }
 
   /**
